@@ -37,12 +37,83 @@
 
 namespace sfframework
 {
+enum class Metadata : int {
+  Obstacle = 0,
+  DistanceLimit = 1,
+  Occluded = 10,
+  SimplifiedOut = 11,
+};
+
+constexpr int kMetadataInvalidBase = 10;
+
+constexpr bool isInvalidMetadata(Metadata metadata)
+{
+  return static_cast<int>(metadata) >= kMetadataInvalidBase;
+}
+
+constexpr bool isObstacleMetadata(Metadata metadata)
+{
+  return metadata == Metadata::Obstacle;
+}
+
+constexpr bool isDistanceLimitMetadata(Metadata metadata)
+{
+  return metadata == Metadata::DistanceLimit;
+}
+
+constexpr Metadata metadataFromInt(int metadata)
+{
+  if (metadata == static_cast<int>(Metadata::DistanceLimit) || metadata == -2) {
+    return Metadata::DistanceLimit;
+  }
+  if (metadata == -1) {
+    return Metadata::Occluded;
+  }
+  if (metadata <= -3) {
+    return Metadata::SimplifiedOut;
+  }
+  if (metadata >= kMetadataInvalidBase) {
+    return static_cast<Metadata>(metadata);
+  }
+  return Metadata::Obstacle;
+}
+
+double computeMahalanobisDistanceSquared(
+  const Eigen::Vector3d &vector,
+  const Eigen::Vector3d &eigenvalues,
+  const Eigen::Matrix3d &eigenvectors)
+{
+  constexpr double kMinEigenvalue = 1e-6;
+  double distance_squared = 0.0;
+  // Use truncation (Moore-Penrose pseudo-inverse): ignore near-zero eigenvalues.
+  for (int i = 0; i < 3; ++i) {
+    const double lambda = eigenvalues[i];
+    if (lambda <= kMinEigenvalue) {
+      continue;
+    }
+    const double projection = vector.dot(eigenvectors.col(i));
+    distance_squared += (projection * projection) / lambda;
+  }
+
+  if (!std::isfinite(distance_squared)) {
+    return std::numeric_limits<double>::infinity();
+  }
+
+  if (distance_squared < 0.0) {
+    distance_squared = 0.0;
+  }
+
+  return distance_squared;
+}
+
 struct RadialBucketPoint
 {
   double angle = 0.0;
   double distance_sq = 0.0;
   Eigen::Vector2d point = Eigen::Vector2d::Zero();
-  int metadata = 0;
+  // Non-negative metadata. Values >= kMetadataInvalidBase are considered invalid.
+  Metadata metadata = Metadata::Obstacle;
+  bool isConnectedToNext = 0;
   int dbscan_label = -1;
   // Selected cluster for this slice: label of the cluster whose centroid
   // is closest to the sensor origin (in XY). -1 if none.
@@ -50,6 +121,7 @@ struct RadialBucketPoint
   // Centroid of the selected cluster (3D) and full 3x3 covariance.
   Eigen::Vector3d selected_dbscan_centroid = Eigen::Vector3d::Zero();
   Eigen::Matrix3d selected_dbscan_covariance = Eigen::Matrix3d::Zero();
+  std::size_t selected_dbscan_point_count = 0;
   Eigen::Vector3d selected_dbscan_eigenvalues = Eigen::Vector3d::Zero();
   Eigen::Matrix3d selected_dbscan_eigenvectors = Eigen::Matrix3d::Zero();
   Eigen::Matrix3d selected_dbscan_precision = Eigen::Matrix3d::Zero();
@@ -125,17 +197,10 @@ public:
         eigenvectors = bucket->selected_dbscan_eigenvectors;
         has_eigendecomposition = eigenvalues.allFinite() && eigenvectors.allFinite();
         if (has_eigendecomposition) {
-          constexpr double kMinEigenvalue = 1e-12;
-          double candidate = 0.0;
-          // Use truncation (Moore-Penrose pseudo-inverse): ignore near-zero eigenvalues.
-          for (int i = 0; i < 3; ++i) {
-            const double lambda = eigenvalues[i];
-            if (lambda <= kMinEigenvalue) {
-              continue;
-            }
-            const double projection = distance_vector.dot(eigenvectors.col(i));
-            candidate += (projection * projection) / lambda;
-          }
+          const double candidate = computeMahalanobisDistanceSquared(
+            distance_vector,
+            eigenvalues,
+            eigenvectors);
           if (std::isfinite(candidate)) {
             mahalanobis_distance_squared = candidate;
           }
@@ -178,6 +243,7 @@ class CompressedStochasticPolygon : public SFStrategy
     double max_distance_from_seer = 0.0;
     double slice_dbscan_eps = 0.0;
     int slice_dbscan_min_points = 0;
+    double density_connection_threshold = 0.0;
     double simplification_mahalanobis_error_threshold = 0.0;
     bool covariance_markers_use_actual_z = false;
     std::vector<int> publish_metadata_filter;
@@ -202,6 +268,8 @@ class CompressedStochasticPolygon : public SFStrategy
     params.max_distance_from_seer = node_->get_parameter(name_ + ".max_distance").as_double();
     params.slice_dbscan_eps = node_->get_parameter(name_ + ".slice_dbscan_eps").as_double();
     params.slice_dbscan_min_points = node_->get_parameter(name_ + ".slice_dbscan_min_points").as_int();
+    params.density_connection_threshold =
+      node_->get_parameter(name_ + ".density_connection_threshold").as_double();
     params.simplification_mahalanobis_error_threshold =
       node_->get_parameter(name_ + ".simplification_mahalanobis_error_threshold").as_double();
     params.covariance_markers_use_actual_z =
@@ -296,7 +364,8 @@ class CompressedStochasticPolygon : public SFStrategy
     const std::vector<std::vector<RadialSlicePoint>> &radial_buckets_multiarray,
     std::vector<int> &selected_label_per_bucket,
     std::vector<Eigen::Vector3d> &selected_centroid_per_bucket,
-    std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket) const
+    std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket,
+    std::vector<std::size_t> &selected_point_count_per_bucket) const
   {
     for (int bucket_idx = 0; bucket_idx < static_cast<int>(radial_buckets_multiarray.size()); ++bucket_idx) {
       const auto &bucket = radial_buckets_multiarray[bucket_idx];
@@ -315,6 +384,7 @@ class CompressedStochasticPolygon : public SFStrategy
       int best_label = -1;
       Eigen::Vector3d best_centroid3 = Eigen::Vector3d::Zero();
       Eigen::Matrix3d best_cov = Eigen::Matrix3d::Zero();
+      std::size_t best_count = 0;
 
       for (auto &kv : label_clouds) {
         int lab = kv.first;
@@ -331,6 +401,7 @@ class CompressedStochasticPolygon : public SFStrategy
           best_dist = d;
           best_label = lab;
           best_centroid3 = centroid3;
+          best_count = cloud.points_.size();
 
           // compute full 3x3 covariance
           Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
@@ -349,6 +420,7 @@ class CompressedStochasticPolygon : public SFStrategy
       selected_label_per_bucket[bucket_idx] = best_label;
       selected_centroid_per_bucket[bucket_idx] = best_centroid3;
       selected_covariance_per_bucket[bucket_idx] = best_cov;
+      selected_point_count_per_bucket[bucket_idx] = best_count;
     }
   }
 
@@ -360,7 +432,8 @@ class CompressedStochasticPolygon : public SFStrategy
     const std::vector<std::vector<RadialSlicePoint>> &radial_buckets_multiarray,
     const std::vector<int> &selected_label_per_bucket,
     const std::vector<Eigen::Vector3d> &selected_centroid_per_bucket,
-    const std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket) const
+    const std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket,
+    const std::vector<std::size_t> &selected_point_count_per_bucket) const
   {
     std::vector<RadialBucketPoint> radial_buckets(circle_subdivisions);
 
@@ -372,11 +445,12 @@ class CompressedStochasticPolygon : public SFStrategy
       radial_buckets[i].point = Eigen::Vector2d(
         std::cos(angle) * max_distance_from_seer,
         std::sin(angle) * max_distance_from_seer);
-      radial_buckets[i].metadata = -2;
+      radial_buckets[i].metadata = Metadata::DistanceLimit;
       radial_buckets[i].dbscan_label = -1;
       radial_buckets[i].selected_dbscan_label = -1;
       radial_buckets[i].selected_dbscan_centroid = Eigen::Vector3d::Zero();
       radial_buckets[i].selected_dbscan_covariance = Eigen::Matrix3d::Zero();
+      radial_buckets[i].selected_dbscan_point_count = 0;
       radial_buckets[i].selected_dbscan_eigenvalues = Eigen::Vector3d::Zero();
       radial_buckets[i].selected_dbscan_eigenvectors = Eigen::Matrix3d::Zero();
       radial_buckets[i].selected_dbscan_precision = Eigen::Matrix3d::Zero();
@@ -388,13 +462,14 @@ class CompressedStochasticPolygon : public SFStrategy
         radial_buckets[i].dbscan_label = selected_label_per_bucket[i];
         radial_buckets[i].selected_dbscan_label = selected_label_per_bucket[i];
         radial_buckets[i].selected_dbscan_centroid = selected_centroid_per_bucket[i];
+        radial_buckets[i].selected_dbscan_point_count = selected_point_count_per_bucket[i];
 
         // Keep the bucket angle tied to the ray index and only accept a
         // selected centroid when DBSCAN produced a valid per-slice label.
         if (radial_buckets[i].selected_dbscan_label >= 0) {
           radial_buckets[i].point = radial_buckets[i].selected_dbscan_centroid.head<2>();
           radial_buckets[i].distance_sq = radial_buckets[i].point.squaredNorm();
-          radial_buckets[i].metadata = 0;
+          radial_buckets[i].metadata = Metadata::Obstacle;
           radial_buckets[i].selected_dbscan_covariance = selected_covariance_per_bucket[i];
           Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(
             radial_buckets[i].selected_dbscan_covariance);
@@ -692,7 +767,7 @@ class CompressedStochasticPolygon : public SFStrategy
         // filter out the occluded points contained within the filled gap
         for (int step = 1; step < j; step++) {
           int target_idx_k = (i + step) % circle_subdivisions;
-          radial_buckets[target_idx_k].metadata = -1;
+          radial_buckets[target_idx_k].metadata = Metadata::Occluded;
         }
 
         // skip ahead over the newly filled virtual points to prevent recursive shadow casting
@@ -702,10 +777,187 @@ class CompressedStochasticPolygon : public SFStrategy
     }
   }
 
+  void defineTopologicalSegmentsDensityBased(
+    std::vector<RadialBucketPoint> &radial_buckets,
+    int circle_subdivisions,
+    const std::vector<std::vector<RadialSlicePoint>> &radial_buckets_multiarray,
+    const std::vector<int> &selected_label_per_bucket,
+    double density_connection_threshold) const
+  {
+    const double threshold_sq = density_connection_threshold * density_connection_threshold;
+    if (circle_subdivisions <= 0) {
+      return;
+    }
+
+    for (int i = 0; i < circle_subdivisions; ++i) {
+      radial_buckets[i].isConnectedToNext = false;
+      const int next_idx = (i + 1) % circle_subdivisions;
+      const auto &bucket_a = radial_buckets_multiarray[i];
+      const auto &bucket_b = radial_buckets_multiarray[next_idx];
+      const int selected_label_a = selected_label_per_bucket[i];
+      const int selected_label_b = selected_label_per_bucket[next_idx];
+      if (bucket_a.empty() || bucket_b.empty()) {
+        continue;
+      }
+      if (selected_label_a < 0 || selected_label_b < 0) {
+        continue;
+      }
+
+      double min_dist_sq = std::numeric_limits<double>::infinity();
+      for (const auto &pa : bucket_a) {
+        if (pa.dbscan_label != selected_label_a) {
+          continue;
+        }
+        for (const auto &pb : bucket_b) {
+          if (pb.dbscan_label != selected_label_b) {
+            continue;
+          }
+          const double dist_sq = (pa.point - pb.point).squaredNorm();
+          if (dist_sq < min_dist_sq) {
+            min_dist_sq = dist_sq;
+            if (min_dist_sq < threshold_sq) {
+              break;
+            }
+          }
+        }
+        if (min_dist_sq < threshold_sq) {
+          break;
+        }
+      }
+
+      if (min_dist_sq < threshold_sq) {
+        radial_buckets[i].isConnectedToNext = true;
+      }
+    }
+  }
+
+  void defineTopologicalSegments(
+    std::vector<RadialBucketPoint> &radial_buckets,
+    int circle_subdivisions,
+    double angle_resolution,
+    double validation_gate) const
+  {
+    for (int i = 0; i < circle_subdivisions; i++) {
+      const auto &point1 = radial_buckets[i];
+
+      if(point1.metadata == Metadata::DistanceLimit){
+        continue;
+      }
+
+      auto p1_distance_sq = point1.distance_sq;
+      
+      auto maximum_eigenvalue = point1.selected_dbscan_eigenvalues.maxCoeff();
+
+      // Calculate the angular width of the shadow cast by this point
+      // double ratio = (maximum_eigenvalue * validation_gate) / (2 * std::sqrt(p1_distance_sq));
+      // double bucket_diff = (ratio >= 1.0) ? (M_PI / 2.0) / angle_resolution : (2 * std::asin(ratio)) / angle_resolution;
+      // int num_buckets_covered = static_cast<int>(std::ceil(bucket_diff));
+
+      int num_buckets_covered = circle_subdivisions / 2;
+
+      // attempt to connect the current point to a subsequent point within the robot radius limits
+      for (int j = 1; j <= num_buckets_covered; j++) {
+        int target_idx = (i + j) % circle_subdivisions;
+        auto point2 = radial_buckets[target_idx];
+
+        if (point2.metadata == Metadata::DistanceLimit) {
+          continue;
+        }
+
+        // Eigen::Vector3d diff_vec(
+        //   point2.point.x() - point1.point.x(),
+        //   point2.point.y() - point1.point.y(),
+        //   0.0);
+    
+        Eigen::Vector3d diff_vec = point2.selected_dbscan_centroid - point1.selected_dbscan_centroid;
+
+
+        auto mahalanobis_dist_sq_1 = computeMahalanobisDistanceSquared(
+          diff_vec,
+          point1.selected_dbscan_eigenvalues,
+          point1.selected_dbscan_eigenvectors
+        );
+        
+        auto mahalanobis_dist_sq_2 = computeMahalanobisDistanceSquared(
+          diff_vec,
+          point2.selected_dbscan_eigenvalues,
+          point2.selected_dbscan_eigenvectors
+        );
+
+        auto mahalanobis_distance_between_points = std::sqrt(std::min<double>(mahalanobis_dist_sq_1, mahalanobis_dist_sq_2));
+
+        if (mahalanobis_distance_between_points > validation_gate) {
+          continue;
+        }
+
+        // Validate that every intermediate point is occluded by the
+        // segment point1-point2. If any point is not occluded, ignore
+        // this segment entirely and continue searching.
+        bool should_continue = false;
+        const Eigen::Vector2d segment_dir = point2.point - point1.point;
+        auto cross2d = [](const Eigen::Vector2d &a, const Eigen::Vector2d &b) {
+          return a.x() * b.y() - a.y() * b.x();
+        };
+
+        for (int step = 1; step < j; step++) {
+          int target_idx_k = (i + step) % circle_subdivisions;
+          const auto &intermediate_point = radial_buckets[target_idx_k];
+
+          const Eigen::Vector2d ray_dir = intermediate_point.point;
+          if (ray_dir.squaredNorm() < epsilon) {
+            should_continue = true;
+            break;
+          }
+
+          const double denom = cross2d(segment_dir, ray_dir);
+          if (std::abs(denom) < 1e-12) {
+            should_continue = true;
+            break;
+          }
+
+          // Solve: point1 + u * segment_dir = v * ray_dir
+          const double u = cross2d(-point1.point, ray_dir) / denom;
+          const double v = cross2d(-point1.point, segment_dir) / denom;
+          if (u < 0.0 || u > 1.0 || v < 0.0) {
+            should_continue = true;
+            break;
+          }
+
+          const Eigen::Vector2d intersection = v * ray_dir;
+          if (intermediate_point.distance_sq <= intersection.squaredNorm() + epsilon) {
+            should_continue = true;
+            break;
+          }
+        }
+
+        if (should_continue) {
+          continue;
+        }
+
+        // that is, if we found two points that are connected to each other
+        // set the first as the start of an edge
+        radial_buckets[i].isConnectedToNext = true;
+
+        for (int step = 1; step < j; step++) {
+          int target_idx_k = (i + step) % circle_subdivisions;
+          auto &intermediate_point = radial_buckets[target_idx_k];
+          if (intermediate_point.metadata == Metadata::DistanceLimit) {
+            continue;
+          }
+          intermediate_point.metadata = Metadata::Occluded;
+        }
+
+        // skip ahead over the newly filled virtual points to prevent recursive shadow casting
+        i += j - 1;
+        break;
+      }
+    }
+  }
+  
   void pruneRemovedBuckets(std::vector<RadialBucketPoint> &radial_buckets) const
   {
     for (int i = static_cast<int>(radial_buckets.size()) - 1; i >= 0; --i) {
-      if (radial_buckets[i].metadata == -1) {
+      if (isInvalidMetadata(radial_buckets[i].metadata)) {
         radial_buckets.erase(radial_buckets.begin() + i);
       }
     }
@@ -715,9 +967,9 @@ class CompressedStochasticPolygon : public SFStrategy
     std::vector<RadialBucketPoint> &radial_buckets,
     double simplification_mahalanobis_error_threshold) const
   {
-    // Example: simplify only obstacle points (metadata == 0) using CGAL.
+    // Example: simplify only obstacle points using CGAL.
     // Instead of removing simplified-out vertices from the vector, we mark
-    // them with negative metadata so downstream logic can ignore them.
+    // them with invalid metadata so downstream logic can ignore them.
     if (radial_buckets.size() <= 3) {
       return;
     }
@@ -733,8 +985,6 @@ class CompressedStochasticPolygon : public SFStrategy
     using CDT = CGAL::Constrained_Delaunay_triangulation_2<Kernel, TDS, CGAL::Exact_predicates_tag>;
     using CT = CGAL::Constrained_triangulation_plus_2<CDT>;
     namespace PS = CGAL::Polyline_simplification_2;
-
-    constexpr int kSimplifiedOutMetadata = -3;
 
     auto mark_simplified_out_obstacle_run = [&](std::size_t begin_idx, std::size_t end_idx) {
       const std::size_t run_size = end_idx - begin_idx;
@@ -807,20 +1057,20 @@ class CompressedStochasticPolygon : public SFStrategy
         }
 
         if (!kept_by_simplification) {
-          radial_buckets[k].metadata = kSimplifiedOutMetadata;
+          radial_buckets[k].metadata = Metadata::SimplifiedOut;
         }
       }
     };
 
     std::size_t idx = 0;
     while (idx < radial_buckets.size()) {
-      if (radial_buckets[idx].metadata != 0) {
+      if (!isObstacleMetadata(radial_buckets[idx].metadata)) {
         ++idx;
         continue;
       }
 
       std::size_t run_begin = idx;
-      while (idx < radial_buckets.size() && radial_buckets[idx].metadata == 0) {
+      while (idx < radial_buckets.size() && isObstacleMetadata(radial_buckets[idx].metadata)) {
         ++idx;
       }
       mark_simplified_out_obstacle_run(run_begin, idx);
@@ -858,7 +1108,7 @@ class CompressedStochasticPolygon : public SFStrategy
 
       pointcloud_buckets.reserve(radial_buckets.size());
       for (const auto &bucket : radial_buckets) {
-        if (allowed_metadata.find(bucket.metadata) != allowed_metadata.end()) {
+        if (allowed_metadata.find(static_cast<int>(bucket.metadata)) != allowed_metadata.end()) {
           pointcloud_buckets.push_back(bucket);
         }
       }
@@ -889,7 +1139,8 @@ class CompressedStochasticPolygon : public SFStrategy
       *iter_x = static_cast<float>(p(0));
       *iter_y = static_cast<float>(p(1));
       *iter_z = 0.0f;
-      *iter_intensity = static_cast<int32_t>((*pointcloud_buckets_to_publish)[i].metadata);
+      *iter_intensity = static_cast<int32_t>(
+        static_cast<int>((*pointcloud_buckets_to_publish)[i].metadata));
       ++iter_x; ++iter_y; ++iter_z; ++iter_intensity;
     }
     pointcloud_publisher_->publish(pc_msg);
@@ -903,17 +1154,46 @@ class CompressedStochasticPolygon : public SFStrategy
     delete_all.action = visualization_msgs::msg::Marker::DELETEALL;
     polyline_markers.markers.push_back(delete_all);
 
-    auto is_distance_limit_metadata = [](int metadata) {
-      return metadata == 1 || metadata == -2;
-    };
-
-    std::vector<geometry_msgs::msg::Point> current_polyline;
     int marker_id = 1;
 
-    auto flush_polyline = [&]() {
-      if (current_polyline.size() < 2) {
-        current_polyline.clear();
-        return;
+    const auto find_next_non_invalid = [&](std::size_t start_idx) -> boost::optional<std::size_t> {
+      const std::size_t num_radial_buckets = radial_buckets.size();
+      if (num_radial_buckets == 0) {
+        return boost::optional<std::size_t>();
+      }
+
+      for (std::size_t step = 1; step < num_radial_buckets; ++step) {
+        const std::size_t idx = (start_idx + step) % num_radial_buckets;
+        if (!isInvalidMetadata(radial_buckets[idx].metadata)) {
+          return boost::optional<std::size_t>(idx);
+        }
+      }
+
+      return boost::optional<std::size_t>();
+    };
+
+    const std::size_t num_radial_buckets = radial_buckets.size();
+    for (std::size_t idx = 0; idx < num_radial_buckets; ++idx) {
+      const auto &bucket = radial_buckets[idx];
+
+      if (isInvalidMetadata(bucket.metadata) || isDistanceLimitMetadata(bucket.metadata)) {
+        continue;
+      }
+
+      std::size_t next_idx = (idx + 1) % num_radial_buckets;
+      bool draw_segment = true;
+
+      if (bucket.isConnectedToNext) {
+        const auto maybe_next = find_next_non_invalid(idx);
+        if (!maybe_next) {
+          draw_segment = false;
+        } else {
+          next_idx = *maybe_next;
+        }
+      }
+
+      if (!draw_segment) {
+        continue;
       }
 
       visualization_msgs::msg::Marker marker;
@@ -925,51 +1205,39 @@ class CompressedStochasticPolygon : public SFStrategy
       marker.action = visualization_msgs::msg::Marker::ADD;
       marker.pose.orientation.w = 1.0;
       marker.scale.x = 0.01;
-      marker.color.r = 0.05f;
-      marker.color.g = 0.8f;
-      marker.color.b = 0.2f;
-      marker.color.a = 1.0f;
-      marker.points = current_polyline;
+
+      if (bucket.isConnectedToNext) {
+        marker.color.r = 0.05f;
+        marker.color.g = 0.8f;
+        marker.color.b = 0.2f;
+        marker.color.a = 1.0f;
+      } else if (!isDistanceLimitMetadata(radial_buckets[next_idx].metadata)) {
+        marker.color.r = 0.7f;
+        marker.color.g = 0.2f;
+        marker.color.b = 0.8f;
+        marker.color.a = 1.0f;
+      } else {
+        marker.color.r = 0.8f;
+        marker.color.g = 0.8f;
+        marker.color.b = 0.8f;
+        marker.color.a = 1.0f;
+      }
+
+      geometry_msgs::msg::Point p_start;
+      p_start.x = bucket.point(0);
+      p_start.y = bucket.point(1);
+      p_start.z = 0.0;
+
+      const auto &next_bucket = radial_buckets[next_idx];
+      geometry_msgs::msg::Point p_end;
+      p_end.x = next_bucket.point(0);
+      p_end.y = next_bucket.point(1);
+      p_end.z = 0.0;
+
+      marker.points.clear();
+      marker.points.push_back(p_start);
+      marker.points.push_back(p_end);
       polyline_markers.markers.push_back(marker);
-      current_polyline.clear();
-    };
-
-    const std::size_t num_radial_buckets = radial_buckets.size();
-    if (num_radial_buckets > 0) {
-      std::size_t start_index = 0;
-      bool found_distance_limit = false;
-      for (std::size_t i = 0; i < num_radial_buckets; ++i) {
-        if (is_distance_limit_metadata(radial_buckets[i].metadata)) {
-          start_index = (i + 1) % num_radial_buckets;
-          found_distance_limit = true;
-          break;
-        }
-      }
-
-      if (!found_distance_limit) {
-        start_index = 0;
-      }
-
-      for (std::size_t offset = 0; offset < num_radial_buckets; ++offset) {
-        const std::size_t idx = (start_index + offset) % num_radial_buckets;
-        const auto &bucket = radial_buckets[idx];
-        const int metadata = bucket.metadata;
-
-        if (is_distance_limit_metadata(metadata)) {
-          flush_polyline();
-          continue;
-        }
-
-        if (metadata == 0) {
-          geometry_msgs::msg::Point p;
-          p.x = bucket.point(0);
-          p.y = bucket.point(1);
-          p.z = 0.0;
-          current_polyline.push_back(p);
-        }
-      }
-
-      flush_polyline();
     }
 
     marker_array_publisher_->publish(polyline_markers);
@@ -1081,7 +1349,7 @@ class CompressedStochasticPolygon : public SFStrategy
       converted_bucket.angle = std::get<0>(bucket);
       converted_bucket.distance_sq = std::get<1>(bucket);
       converted_bucket.point = std::get<2>(bucket);
-      converted_bucket.metadata = std::get<3>(bucket);
+      converted_bucket.metadata = metadataFromInt(std::get<3>(bucket));
       converted_bucket.dbscan_label = -1;
       converted_buckets.push_back(converted_bucket);
     }
@@ -1106,6 +1374,7 @@ class CompressedStochasticPolygon : public SFStrategy
     node_->declare_parameter(name_ + ".max_distance", 5.0);
     node_->declare_parameter(name_ + ".slice_dbscan_eps", 0.5);
     node_->declare_parameter(name_ + ".slice_dbscan_min_points", 10);
+    node_->declare_parameter(name_ + ".density_connection_threshold", 0.25);
     // Squared geometric error threshold used by CGAL simplification stop criterion.
     node_->declare_parameter(name_ + ".simplification_mahalanobis_error_threshold", 0.0025);
     // Draw covariance markers at z=0 (false) or at the actual centroid height (true).
@@ -1174,12 +1443,16 @@ class CompressedStochasticPolygon : public SFStrategy
     std::vector<Eigen::Matrix3d> selected_covariance_per_bucket(
       params.circle_subdivisions,
       Eigen::Matrix3d::Zero());
+    std::vector<std::size_t> selected_point_count_per_bucket(
+      params.circle_subdivisions,
+      0);
 
     selectClosestClusters(
       radial_buckets_multiarray,
       selected_label_per_bucket,
       selected_centroid_per_bucket,
-      selected_covariance_per_bucket);
+      selected_covariance_per_bucket,
+      selected_point_count_per_bucket);
 
     auto radial_buckets = buildRadialBuckets(
       params.circle_subdivisions,
@@ -1189,7 +1462,15 @@ class CompressedStochasticPolygon : public SFStrategy
       radial_buckets_multiarray,
       selected_label_per_bucket,
       selected_centroid_per_bucket,
-      selected_covariance_per_bucket);
+      selected_covariance_per_bucket,
+      selected_point_count_per_bucket);
+
+    defineTopologicalSegmentsDensityBased(
+      radial_buckets,
+      params.circle_subdivisions,
+      radial_buckets_multiarray,
+      selected_label_per_bucket,
+      params.density_connection_threshold);
 
     publishPointcloudMultiarray(
       grid_map,
@@ -1204,12 +1485,12 @@ class CompressedStochasticPolygon : public SFStrategy
       radial_buckets,
       params.covariance_markers_use_actual_z);
 
-    fillOcclusionsBPA(
-      radial_buckets,
-      params.circle_subdivisions,
-      angle_resolution,
-      max_distance_from_seer_sqrd,
-      params.robot_radius);
+    // fillOcclusionsBPA(
+    //   radial_buckets,
+    //   params.circle_subdivisions,
+    //   angle_resolution,
+    //   max_distance_from_seer_sqrd,
+    //   params.robot_radius);
 
     pruneRemovedBuckets(radial_buckets);
 

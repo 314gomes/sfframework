@@ -39,7 +39,7 @@ namespace sfframework
 {
 enum class Metadata : int {
   Obstacle = 0,
-  DistanceLimit = 1,
+  DistanceLimit = 12,
   Occluded = 10,
   SimplifiedOut = 11,
 };
@@ -233,6 +233,16 @@ struct RadialSlicePoint
 
 class CompressedStochasticPolygon : public SFStrategy
 {
+  // CGAL kernel used by the triangulation/simplification pipeline.
+  using Kernel = CGAL::Exact_predicates_inexact_constructions_kernel;
+  using VbBase = CGAL::Polyline_simplification_2::Vertex_base_2<Kernel>;
+  using Vb = CGAL::Triangulation_vertex_base_with_info_2<std::size_t, Kernel, VbBase>;
+  using Fb = CGAL::Constrained_triangulation_face_base_2<Kernel>;
+  using TDS = CGAL::Triangulation_data_structure_2<Vb, Fb>;
+  // Constrained Delaunay triangulation is the geometric support used internally
+  // by Polyline_simplification_2 to evaluate removable vertices.
+  using CDT = CGAL::Constrained_Delaunay_triangulation_2<Kernel, TDS, CGAL::Exact_predicates_tag>;
+  using CT = CGAL::Constrained_triangulation_plus_2<CDT>;
   struct ProcessParams
   {
     std::vector<std::string> input_tags;
@@ -243,7 +253,7 @@ class CompressedStochasticPolygon : public SFStrategy
     double max_distance_from_seer = 0.0;
     double slice_dbscan_eps = 0.0;
     int slice_dbscan_min_points = 0;
-    double density_connection_threshold = 0.0;
+    double connection_distance_threshold = 0.0;
     double simplification_mahalanobis_error_threshold = 0.0;
     bool covariance_markers_use_actual_z = false;
     std::vector<int> publish_metadata_filter;
@@ -268,8 +278,8 @@ class CompressedStochasticPolygon : public SFStrategy
     params.max_distance_from_seer = node_->get_parameter(name_ + ".max_distance").as_double();
     params.slice_dbscan_eps = node_->get_parameter(name_ + ".slice_dbscan_eps").as_double();
     params.slice_dbscan_min_points = node_->get_parameter(name_ + ".slice_dbscan_min_points").as_int();
-    params.density_connection_threshold =
-      node_->get_parameter(name_ + ".density_connection_threshold").as_double();
+    params.connection_distance_threshold =
+      node_->get_parameter(name_ + ".connection_distance_threshold").as_double();
     params.simplification_mahalanobis_error_threshold =
       node_->get_parameter(name_ + ".simplification_mahalanobis_error_threshold").as_double();
     params.covariance_markers_use_actual_z =
@@ -782,9 +792,9 @@ class CompressedStochasticPolygon : public SFStrategy
     int circle_subdivisions,
     const std::vector<std::vector<RadialSlicePoint>> &radial_buckets_multiarray,
     const std::vector<int> &selected_label_per_bucket,
-    double density_connection_threshold) const
+    double connection_distance_threshold) const
   {
-    const double threshold_sq = density_connection_threshold * density_connection_threshold;
+    const double threshold_sq = connection_distance_threshold * connection_distance_threshold;
     if (circle_subdivisions <= 0) {
       return;
     }
@@ -974,107 +984,183 @@ class CompressedStochasticPolygon : public SFStrategy
       return;
     }
 
-    // CGAL kernel used by the triangulation/simplification pipeline.
-    using Kernel = CGAL::Exact_predicates_inexact_constructions_kernel;
-    using VbBase = CGAL::Polyline_simplification_2::Vertex_base_2<Kernel>;
-    using Vb = CGAL::Triangulation_vertex_base_with_info_2<std::size_t, Kernel, VbBase>;
-    using Fb = CGAL::Constrained_triangulation_face_base_2<Kernel>;
-    using TDS = CGAL::Triangulation_data_structure_2<Vb, Fb>;
-    // Constrained Delaunay triangulation is the geometric support used internally
-    // by Polyline_simplification_2 to evaluate removable vertices.
-    using CDT = CGAL::Constrained_Delaunay_triangulation_2<Kernel, TDS, CGAL::Exact_predicates_tag>;
-    using CT = CGAL::Constrained_triangulation_plus_2<CDT>;
-    namespace PS = CGAL::Polyline_simplification_2;
-
-    auto mark_simplified_out_obstacle_run = [&](std::size_t begin_idx, std::size_t end_idx) {
-      const std::size_t run_size = end_idx - begin_idx;
-      if (run_size < 3) {
-        return;
+    const std::size_t bucket_count = radial_buckets.size();
+    bool any_valid = false;
+    bool any_start = false;
+    for (std::size_t i = 0; i < bucket_count; ++i) {
+      if (isValidSectionPoint(radial_buckets, i)) {
+        any_valid = true;
       }
-
-      std::list<Kernel::Point_2> polyline;
-      for (std::size_t k = begin_idx; k < end_idx; ++k) {
-        const auto &point = radial_buckets[k].point;
-        polyline.emplace_back(point.x(), point.y());
+      if (isSectionStart(radial_buckets, i)) {
+        any_start = true;
       }
+    }
 
-      CT cgal_constraints;
-      const bool is_closed_run = (begin_idx == 0 && end_idx == radial_buckets.size());
-      const auto constraint_id = cgal_constraints.insert_constraint(polyline.begin(), polyline.end(), is_closed_run);
+    if (!any_valid) {
+      return;
+    }
 
-      std::size_t info_idx = begin_idx;
-      for (auto it = cgal_constraints.vertices_in_constraint_begin(constraint_id);
-           it != cgal_constraints.vertices_in_constraint_end(constraint_id);
-           ++it) {
-        if (info_idx < end_idx) {
-          (*it)->info() = info_idx;
-          ++info_idx;
-        } else {
-          (*it)->info() = begin_idx;
+    if (!any_start) {
+      std::vector<std::size_t> section_indices;
+      section_indices.reserve(bucket_count);
+      for (std::size_t i = 0; i < bucket_count; ++i) {
+        if (isValidSectionPoint(radial_buckets, i)) {
+          section_indices.push_back(i);
         }
       }
+      markSimplifiedOutSection(
+        radial_buckets,
+        section_indices,
+        true,
+        simplification_mahalanobis_error_threshold);
+      return;
+    }
 
-      const RadialBucketMahalanobisCost custom_cost(
-        &radial_buckets);
-
-      auto removed_vertices = PS::simplify(
-        cgal_constraints,
-        custom_cost,
-        PS::Stop_above_cost_threshold(simplification_mahalanobis_error_threshold));
-      (void)removed_vertices;
-
-      std::vector<Eigen::Vector2d> simplified_points;
-      simplified_points.reserve(run_size);
-
-      for (auto it = cgal_constraints.vertices_in_constraint_begin(constraint_id);
-           it != cgal_constraints.vertices_in_constraint_end(constraint_id);
-           ++it) {
-        const auto &cgal_point = (*it)->point();
-        Eigen::Vector2d point(static_cast<double>(cgal_point.x()), static_cast<double>(cgal_point.y()));
-        simplified_points.push_back(point);
-      }
-
-      if (is_closed_run && simplified_points.size() > 1) {
-        const auto &first_point = simplified_points.front();
-        const auto &last_point = simplified_points.back();
-        if ((first_point - last_point).squaredNorm() < epsilon) {
-          simplified_points.pop_back();
-        }
-      }
-
-      if (simplified_points.empty()) {
-        return;
-      }
-
-      for (std::size_t k = begin_idx; k < end_idx; ++k) {
-        const auto &original_point = radial_buckets[k].point;
-        bool kept_by_simplification = false;
-        for (const auto &simplified_point : simplified_points) {
-          if ((simplified_point - original_point).squaredNorm() < epsilon) {
-            kept_by_simplification = true;
-            break;
-          }
-        }
-
-        if (!kept_by_simplification) {
-          radial_buckets[k].metadata = Metadata::SimplifiedOut;
-        }
-      }
-    };
-
-    std::size_t idx = 0;
-    while (idx < radial_buckets.size()) {
-      if (!isObstacleMetadata(radial_buckets[idx].metadata)) {
-        ++idx;
+    std::vector<bool> visited(bucket_count, false);
+    for (std::size_t start_idx = 0; start_idx < bucket_count; ++start_idx) {
+      if (!isSectionStart(radial_buckets, start_idx) || visited[start_idx]) {
         continue;
       }
 
-      std::size_t run_begin = idx;
-      while (idx < radial_buckets.size() && isObstacleMetadata(radial_buckets[idx].metadata)) {
-        ++idx;
+      std::vector<std::size_t> section_indices;
+      std::size_t idx = start_idx;
+      while (true) {
+        if (!isValidSectionPoint(radial_buckets, idx) || visited[idx]) {
+          break;
+        }
+
+        if (!isObstacleMetadata(radial_buckets[idx].metadata)) {
+          visited[idx] = true;
+          break;
+        }
+
+        section_indices.push_back(idx);
+        visited[idx] = true;
+
+        const std::size_t next_idx = (idx + 1) % bucket_count;
+        if (!isValidSectionPoint(radial_buckets, next_idx) || !radial_buckets[idx].isConnectedToNext) {
+          break;
+        }
+
+        if (next_idx == start_idx) {
+          break;
+        }
+
+        idx = next_idx;
       }
-      mark_simplified_out_obstacle_run(run_begin, idx);
+
+      markSimplifiedOutSection(
+        radial_buckets,
+        section_indices,
+        false,
+        simplification_mahalanobis_error_threshold);
     }
+  }
+
+  void markSimplifiedOutSection(
+    std::vector<RadialBucketPoint> &radial_buckets,
+    const std::vector<std::size_t> &section_indices,
+    bool is_closed_run,
+    double simplification_mahalanobis_error_threshold) const
+  {
+    const std::size_t run_size = section_indices.size();
+    if (run_size < 3) {
+      return;
+    }
+
+    std::list<Kernel::Point_2> polyline;
+    for (const auto bucket_idx : section_indices) {
+      const auto &point = radial_buckets[bucket_idx].point;
+      polyline.emplace_back(point.x(), point.y());
+    }
+
+    CT cgal_constraints;
+    const auto constraint_id = cgal_constraints.insert_constraint(
+      polyline.begin(),
+      polyline.end(),
+      is_closed_run);
+
+    std::size_t info_idx = 0;
+    for (auto it = cgal_constraints.vertices_in_constraint_begin(constraint_id);
+         it != cgal_constraints.vertices_in_constraint_end(constraint_id);
+         ++it) {
+      if (info_idx < run_size) {
+        (*it)->info() = section_indices[info_idx];
+        ++info_idx;
+      } else {
+        (*it)->info() = section_indices.front();
+      }
+    }
+
+    const RadialBucketMahalanobisCost custom_cost(
+      &radial_buckets);
+
+    auto removed_vertices = CGAL::Polyline_simplification_2::simplify(
+      cgal_constraints,
+      custom_cost,
+      CGAL::Polyline_simplification_2::Stop_above_cost_threshold(
+        simplification_mahalanobis_error_threshold));
+    (void)removed_vertices;
+
+    std::vector<Eigen::Vector2d> simplified_points;
+    simplified_points.reserve(run_size);
+
+    for (auto it = cgal_constraints.vertices_in_constraint_begin(constraint_id);
+         it != cgal_constraints.vertices_in_constraint_end(constraint_id);
+         ++it) {
+      const auto &cgal_point = (*it)->point();
+      Eigen::Vector2d point(static_cast<double>(cgal_point.x()), static_cast<double>(cgal_point.y()));
+      simplified_points.push_back(point);
+    }
+
+    if (is_closed_run && simplified_points.size() > 1) {
+      const auto &first_point = simplified_points.front();
+      const auto &last_point = simplified_points.back();
+      if ((first_point - last_point).squaredNorm() < epsilon) {
+        simplified_points.pop_back();
+      }
+    }
+
+    if (simplified_points.empty()) {
+      return;
+    }
+
+    for (const auto bucket_idx : section_indices) {
+      const auto &original_point = radial_buckets[bucket_idx].point;
+      bool kept_by_simplification = false;
+      for (const auto &simplified_point : simplified_points) {
+        if ((simplified_point - original_point).squaredNorm() < epsilon) {
+          kept_by_simplification = true;
+          break;
+        }
+      }
+
+      if (!kept_by_simplification) {
+        radial_buckets[bucket_idx].metadata = Metadata::SimplifiedOut;
+      }
+    }
+  }
+
+  bool isValidSectionPoint(
+    const std::vector<RadialBucketPoint> &radial_buckets,
+    std::size_t idx) const
+  {
+    return !isInvalidMetadata(radial_buckets[idx].metadata);
+  }
+
+  bool isSectionStart(
+    const std::vector<RadialBucketPoint> &radial_buckets,
+    std::size_t idx) const
+  {
+    if (!isValidSectionPoint(radial_buckets, idx)) {
+      return false;
+    }
+    const std::size_t bucket_count = radial_buckets.size();
+    const std::size_t prev = (idx + bucket_count - 1) % bucket_count;
+    if (!isValidSectionPoint(radial_buckets, prev)) {
+      return true;
+    }
+    return !radial_buckets[prev].isConnectedToNext;
   }
 
   void publishDebugData(
@@ -1374,9 +1460,9 @@ class CompressedStochasticPolygon : public SFStrategy
     node_->declare_parameter(name_ + ".max_distance", 5.0);
     node_->declare_parameter(name_ + ".slice_dbscan_eps", 0.5);
     node_->declare_parameter(name_ + ".slice_dbscan_min_points", 10);
-    node_->declare_parameter(name_ + ".density_connection_threshold", 0.25);
+    node_->declare_parameter(name_ + ".connection_distance_threshold", 0.015);
     // Squared geometric error threshold used by CGAL simplification stop criterion.
-    node_->declare_parameter(name_ + ".simplification_mahalanobis_error_threshold", 0.0025);
+    node_->declare_parameter(name_ + ".simplification_mahalanobis_error_threshold", 0.9);
     // Draw covariance markers at z=0 (false) or at the actual centroid height (true).
     node_->declare_parameter(name_ + ".covariance_markers_use_actual_z", false);
     // If empty, all metadata values are published in debug outputs.
@@ -1470,7 +1556,7 @@ class CompressedStochasticPolygon : public SFStrategy
       params.circle_subdivisions,
       radial_buckets_multiarray,
       selected_label_per_bucket,
-      params.density_connection_threshold);
+      params.connection_distance_threshold);
 
     publishPointcloudMultiarray(
       grid_map,
@@ -1492,7 +1578,7 @@ class CompressedStochasticPolygon : public SFStrategy
     //   max_distance_from_seer_sqrd,
     //   params.robot_radius);
 
-    pruneRemovedBuckets(radial_buckets);
+    // pruneRemovedBuckets(radial_buckets);
 
     simplifyRadialBuckets(
       radial_buckets,

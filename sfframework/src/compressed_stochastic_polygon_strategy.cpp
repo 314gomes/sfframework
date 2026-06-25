@@ -35,6 +35,9 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "sfframework/msg/compressed_haptic_map.hpp"
+#include "sfframework/msg/stochastic_vertex.hpp"
+
 namespace sfframework
 {
 enum class Metadata : int {
@@ -266,6 +269,7 @@ class CompressedStochasticPolygon : public SFStrategy
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr distances_multiarray_publisher_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_array_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr laserscan_publisher_;
+  rclcpp::Publisher<sfframework::msg::CompressedHapticMap>::SharedPtr compressed_haptic_map_publisher_;
 
   ProcessParams loadProcessParams() const
   {
@@ -1040,6 +1044,34 @@ class CompressedStochasticPolygon : public SFStrategy
     return !radial_buckets[prev].isConnectedToNext;
   }
 
+  bool isAllLimitFromThisToNextValid(
+    const std::vector<RadialBucketPoint> &radial_buckets,
+    std::size_t start_idx) const
+  {
+    const std::size_t bucket_count = radial_buckets.size();
+    if (bucket_count == 0 || start_idx >= bucket_count) {
+      return false;
+    }
+
+    for (std::size_t step = 1; step < bucket_count; ++step) {
+      const std::size_t idx = (start_idx + step) % bucket_count;
+      const auto metadata = radial_buckets[idx].metadata;
+
+      if(!isInvalidMetadata(metadata) && step == 1){
+        return false;
+      }
+
+      if (!isInvalidMetadata(metadata)) {
+        return true;
+      }
+      if (!isDistanceLimitMetadata(metadata)) {
+        return false;
+      }
+    }
+
+    return false;
+  }
+
   void publishDebugData(
     const std::string &frame_id,
     rclcpp::Time stamp,
@@ -1327,6 +1359,51 @@ class CompressedStochasticPolygon : public SFStrategy
       publish_metadata_filter);
   }
 
+  void publishCompressedHapticMap(
+    const std::string &frame_id,
+    rclcpp::Time stamp,
+    const std::vector<RadialBucketPoint> &radial_buckets) const
+  {
+    if (!compressed_haptic_map_publisher_) {
+      return;
+    }
+
+    auto msg = sfframework::msg::CompressedHapticMap();
+    msg.header.frame_id = frame_id;
+    msg.header.stamp = stamp;
+
+    msg.vertices.reserve(radial_buckets.size());
+    const std::size_t bucket_count = radial_buckets.size();
+    for (std::size_t i = 0; i < bucket_count; ++i) {
+      const auto &bucket = radial_buckets[i];
+      if (isInvalidMetadata(bucket.metadata)) {
+        continue;
+      }
+      if (isDistanceLimitMetadata(bucket.metadata)) {
+        continue;
+      }
+
+      const std::size_t next_idx = (i + 1) % bucket_count;
+
+      sfframework::msg::StochasticVertex vertex;
+      vertex.x = static_cast<float>(bucket.point.x());
+      vertex.y = static_cast<float>(bucket.point.y());
+
+      if (bucket.isConnectedToNext) {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_OBSTACLE;
+      } else if (isAllLimitFromThisToNextValid(radial_buckets, i)) {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_FREE_SPACE;
+      } else {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_OCCLUDED;
+      }
+
+      vertex.perpendicular_variance = 0.0f;
+      msg.vertices.emplace_back(vertex);
+    }
+
+    compressed_haptic_map_publisher_->publish(msg);
+  }
+
   void onInitialize(grid_map::GridMap &grid_map) override
   {
     node_->declare_parameter(name_ + ".input_tags", std::vector<std::string>());
@@ -1354,6 +1431,8 @@ class CompressedStochasticPolygon : public SFStrategy
     laserscan_publisher_ = node_->create_publisher<sensor_msgs::msg::LaserScan>("~/debug_laserscan", 10);
     pointcloud_multiarray_publisher_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug_pointcloud_multiarray", 10);
     distances_multiarray_publisher_ = node_->create_publisher<std_msgs::msg::Float64MultiArray>("~/debug_distances_multiarray", 10);
+    compressed_haptic_map_publisher_ =
+      node_->create_publisher<sfframework::msg::CompressedHapticMap>("~/compressed_haptic_map", 10);
   }
 
   void onProcess(PartitioningContext &context, grid_map::GridMap &grid_map) override
@@ -1469,6 +1548,12 @@ class CompressedStochasticPolygon : public SFStrategy
       angle_resolution,
       params.max_distance_from_seer,
       params.publish_metadata_filter);
+    
+    publishCompressedHapticMap(
+      grid_map.getFrameId(),
+      rclcpp::Time(context.header.stamp),
+      radial_buckets
+    );
 
     auto tend = std::chrono::high_resolution_clock::now();
     auto duration = tend - tstart;

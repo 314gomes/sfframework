@@ -152,7 +152,13 @@ private:
       marker.type = visualization_msgs::msg::Marker::LINE_STRIP;
       marker.action = visualization_msgs::msg::Marker::ADD;
       marker.pose.orientation.w = 1.0;
-      marker.scale.x = static_cast<float>(line_width_);
+
+      if(vertex.state == sfframework::msg::StochasticVertex::STATE_OBSTACLE){
+        marker.scale.x = static_cast<float>(vertex.perpendicular_std*2);
+      }
+      else{
+        marker.scale.x = static_cast<float>(line_width_);
+      }
 
       switch (vertex.state) {
         case sfframework::msg::StochasticVertex::STATE_OBSTACLE:

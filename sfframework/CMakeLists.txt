@@ -125,6 +125,8 @@ ament_target_dependencies(sfframework_default_sf_strategies
   sensor_msgs
   tf2_sensor_msgs
   tf2_geometry_msgs
+  std_msgs
+  rosidl_default_runtime
 )
 
 if(imu_transformer_FOUND)
@@ -172,6 +174,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   ${msg_files}
   DEPENDENCIES std_msgs
 )
+
+rosidl_get_typesupport_target(cpp_typesupport_target "${PROJECT_NAME}" "rosidl_typesupport_cpp")
+target_link_libraries(sfframework_default_sf_strategies "${cpp_typesupport_target}")
 
 ament_export_dependencies(rosidl_default_runtime)
 

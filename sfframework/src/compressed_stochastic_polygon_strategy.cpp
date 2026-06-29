@@ -121,6 +121,11 @@ struct RadialBucketPoint
   // Selected cluster for this slice: label of the cluster whose centroid
   // is closest to the sensor origin (in XY). -1 if none.
   int selected_dbscan_label = -1;
+
+  // The actual selected cluster pointcloud
+  std::shared_ptr<const open3d::geometry::PointCloud> selected_cluster_cloud;
+
+
   // Centroid of the selected cluster (3D) and full 3x3 covariance.
   Eigen::Vector3d selected_dbscan_centroid = Eigen::Vector3d::Zero();
   Eigen::Matrix3d selected_dbscan_covariance = Eigen::Matrix3d::Zero();
@@ -265,6 +270,7 @@ class CompressedStochasticPolygon : public SFStrategy
   rclcpp::Publisher<geometry_msgs::msg::PolygonStamped>::SharedPtr polygon_publisher_;
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr process_time_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_publisher_again_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_multiarray_publisher_;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr distances_multiarray_publisher_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_array_publisher_;
@@ -379,21 +385,25 @@ class CompressedStochasticPolygon : public SFStrategy
     std::vector<int> &selected_label_per_bucket,
     std::vector<Eigen::Vector3d> &selected_centroid_per_bucket,
     std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket,
-    std::vector<std::size_t> &selected_point_count_per_bucket) const
+    std::vector<std::size_t> &selected_point_count_per_bucket,
+    std::vector<std::shared_ptr<open3d::geometry::PointCloud>> &selected_cloud_per_bucket) const
   {
     for (int bucket_idx = 0; bucket_idx < static_cast<int>(radial_buckets_multiarray.size()); ++bucket_idx) {
       const auto &bucket = radial_buckets_multiarray[bucket_idx];
       if (bucket.empty()) continue;
 
       // Group points per DBSCAN label using Open3D point clouds
-      std::unordered_map<int, open3d::geometry::PointCloud> label_clouds;
+      std::unordered_map<int, std::shared_ptr<open3d::geometry::PointCloud>> label_clouds;
       for (const auto &tup : bucket) {
-        int lab = tup.dbscan_label;
-        if (lab < 0) continue;
-        label_clouds[lab].points_.push_back(tup.point);
+          int lab = tup.dbscan_label;
+          if (lab < 0) continue;
+          auto &cloud_ptr = label_clouds[lab];
+          if (!cloud_ptr) cloud_ptr = std::make_shared<open3d::geometry::PointCloud>();
+          cloud_ptr->points_.push_back(tup.point);
       }
 
       // Choose the label whose centroid (projected to XY) is closest to origin
+      std::shared_ptr<open3d::geometry::PointCloud> best_cloud_ptr = nullptr;
       double best_dist = std::numeric_limits<double>::infinity();
       int best_label = -1;
       Eigen::Vector3d best_centroid3 = Eigen::Vector3d::Zero();
@@ -403,25 +413,26 @@ class CompressedStochasticPolygon : public SFStrategy
       for (auto &kv : label_clouds) {
         int lab = kv.first;
         auto &cloud = kv.second;
-        if (cloud.points_.empty()) continue;
+        if (cloud.get()->points_.empty()) continue;
 
         // Compute centroid using Open3D helper if available
         Eigen::Vector3d centroid3 = Eigen::Vector3d::Zero();
         // prefer Open3D method when present
-        centroid3 = cloud.GetCenter();
+        centroid3 = cloud->GetCenter();
 
         double d = centroid3.head<2>().squaredNorm();
         if (d < best_dist) {
           best_dist = d;
           best_label = lab;
           best_centroid3 = centroid3;
-          best_count = cloud.points_.size();
+          best_count = cloud->points_.size();
+          best_cloud_ptr = kv.second;   // kv.second is the shared_ptr<PointCloud>
 
           // compute full 3x3 covariance
           Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-          const double n = static_cast<double>(cloud.points_.size());
+          const double n = static_cast<double>(cloud->points_.size());
           if (n > 0) {
-            for (const auto &p : cloud.points_) {
+            for (const auto &p : cloud->points_) {
               Eigen::Vector3d diff = p - centroid3;
               cov += diff * diff.transpose();
             }
@@ -431,6 +442,7 @@ class CompressedStochasticPolygon : public SFStrategy
         }
       }
 
+      selected_cloud_per_bucket[bucket_idx] = best_cloud_ptr;  // nullptr if no cluster chosen
       selected_label_per_bucket[bucket_idx] = best_label;
       selected_centroid_per_bucket[bucket_idx] = best_centroid3;
       selected_covariance_per_bucket[bucket_idx] = best_cov;
@@ -447,7 +459,8 @@ class CompressedStochasticPolygon : public SFStrategy
     const std::vector<int> &selected_label_per_bucket,
     const std::vector<Eigen::Vector3d> &selected_centroid_per_bucket,
     const std::vector<Eigen::Matrix3d> &selected_covariance_per_bucket,
-    const std::vector<std::size_t> &selected_point_count_per_bucket) const
+    const std::vector<std::size_t> &selected_point_count_per_bucket,
+    std::vector<std::shared_ptr<open3d::geometry::PointCloud>> &selected_cloud_per_bucket) const
   {
     std::vector<RadialBucketPoint> radial_buckets(circle_subdivisions);
 
@@ -468,6 +481,8 @@ class CompressedStochasticPolygon : public SFStrategy
       radial_buckets[i].selected_dbscan_eigenvalues = Eigen::Vector3d::Zero();
       radial_buckets[i].selected_dbscan_eigenvectors = Eigen::Matrix3d::Zero();
       radial_buckets[i].selected_dbscan_precision = Eigen::Matrix3d::Zero();
+      radial_buckets[i].selected_cluster_cloud = selected_cloud_per_bucket[i];
+
 
       if (!radial_buckets_multiarray[i].empty()) {
         // Use the per-slice selected cluster label (closest centroid) instead
@@ -1360,11 +1375,12 @@ class CompressedStochasticPolygon : public SFStrategy
   }
 
   void publishCompressedHapticMap(
-    const std::string &frame_id,
-    rclcpp::Time stamp,
-    const std::vector<RadialBucketPoint> &radial_buckets) const
+      const std::string &frame_id,
+      rclcpp::Time stamp,
+      const std::vector<RadialBucketPoint> &radial_buckets) const
   {
-    if (!compressed_haptic_map_publisher_) {
+    if (!compressed_haptic_map_publisher_)
+    {
       return;
     }
 
@@ -1372,32 +1388,164 @@ class CompressedStochasticPolygon : public SFStrategy
     msg.header.frame_id = frame_id;
     msg.header.stamp = stamp;
 
-    msg.vertices.reserve(radial_buckets.size());
     const std::size_t bucket_count = radial_buckets.size();
-    for (std::size_t i = 0; i < bucket_count; ++i) {
+    msg.vertices.reserve(bucket_count);
+
+    for (std::size_t i = 0; i < bucket_count; ++i)
+    {
       const auto &bucket = radial_buckets[i];
-      if (isInvalidMetadata(bucket.metadata)) {
+
+      // Skip buckets that were simplified out or are distance limits
+      if (isInvalidMetadata(bucket.metadata))
+      {
         continue;
       }
-      if (isDistanceLimitMetadata(bucket.metadata)) {
+      if (isDistanceLimitMetadata(bucket.metadata))
+      {
         continue;
       }
 
-      const std::size_t next_idx = (i + 1) % bucket_count;
-
+      // At this point, bucket is an obstacle vertex that survived simplification.
       sfframework::msg::StochasticVertex vertex;
       vertex.x = static_cast<float>(bucket.point.x());
       vertex.y = static_cast<float>(bucket.point.y());
 
-      if (bucket.isConnectedToNext) {
-        vertex.state = sfframework::msg::StochasticVertex::STATE_OBSTACLE;
-      } else if (isAllLimitFromThisToNextValid(radial_buckets, i)) {
-        vertex.state = sfframework::msg::StochasticVertex::STATE_FREE_SPACE;
-      } else {
-        vertex.state = sfframework::msg::StochasticVertex::STATE_OCCLUDED;
+      // Find the next output vertex (next obstacle point not invalid and not distance limit)
+      std::size_t next_valid = (i + 1) % bucket_count;
+      while (isInvalidMetadata(radial_buckets[next_valid].metadata) ||
+             isDistanceLimitMetadata(radial_buckets[next_valid].metadata))
+      {
+        next_valid = (next_valid + 1) % bucket_count;
+        // Safety: if we wrapped around and only one valid vertex exists, break
+        if (next_valid == i)
+        {
+          break;
+        }
       }
 
-      vertex.perpendicular_variance = 0.0f;
+      if (next_valid == i)
+      {
+        // Only one obstacle vertex in the whole map – no edge to define
+        vertex.state = sfframework::msg::StochasticVertex::STATE_OBSTACLE;
+        vertex.perpendicular_std = 0.0f;
+        msg.vertices.emplace_back(vertex);
+        break;
+      }
+
+      // Determine edge state (same logic as before)
+      if (bucket.isConnectedToNext)
+      {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_OBSTACLE;
+
+        // Aggregate points of all buckets between i and next_valid (inclusive)
+        open3d::geometry::PointCloud edge_cloud;
+
+        // current bucket
+        if (radial_buckets[i].selected_cluster_cloud)
+        {
+          edge_cloud += *radial_buckets[i].selected_cluster_cloud;
+        }
+
+        // intermediate removed buckets (they are marked invalid)
+        for (std::size_t k = (i + 1) % bucket_count; k != next_valid; k = (k + 1) % bucket_count)
+        {
+          if (radial_buckets[k].selected_cluster_cloud)
+          {
+            edge_cloud += *radial_buckets[k].selected_cluster_cloud;
+          }
+        }
+
+        // next valid vertex
+        if (radial_buckets[next_valid].selected_cluster_cloud)
+        {
+          edge_cloud += *radial_buckets[next_valid].selected_cluster_cloud;
+        }
+
+        // Compute perpendicular variance
+        if (edge_cloud.points_.empty())
+        {
+          vertex.perpendicular_std = 0.0f;
+        }
+        else
+        {
+          const Eigen::Vector2d p1 = bucket.point;
+          const Eigen::Vector2d p2 = radial_buckets[next_valid].point;
+          const Eigen::Vector2d edge_vec = p2 - p1;
+          const double edge_len_sq = edge_vec.squaredNorm();
+          if (edge_len_sq < 1e-12)
+          {
+            vertex.perpendicular_std = 0.0f;
+          }
+          else
+          {
+            double sum_sq_dist = 0.0;
+            for (const auto &pt : edge_cloud.points_)
+            {
+              // Project 3D point to XY plane
+              Eigen::Vector2d p(pt(0), pt(1));
+              // Distance = |edge_vec × (p - p1)| / |edge_vec|
+              const double cross = edge_vec.x() * (p.y() - p1.y()) -
+                                   edge_vec.y() * (p.x() - p1.x());
+              const double dist = std::abs(cross) / std::sqrt(edge_len_sq);
+              sum_sq_dist += dist * dist;
+            }
+            vertex.perpendicular_std = static_cast<float>(
+              std::sqrt(sum_sq_dist / static_cast<double>(edge_cloud.points_.size())));
+          }
+        }
+
+
+
+
+        // --- Debug: publish edge point cloud if the edge contains a hardcoded bucket index ---
+        // const std::size_t DEBUG_BUCKET_INDEX = 10;   // TODO: replace with the desired bucket index
+        // bool edge_contains_debug_bucket = false;
+        // // Circular interval check [i, next_valid] (inclusive both ends)
+        // if (next_valid >= i) {
+        //     if (DEBUG_BUCKET_INDEX >= i && DEBUG_BUCKET_INDEX <= next_valid) {
+        //         edge_contains_debug_bucket = true;
+        //     }
+        // } else {
+        //     // Wrap-around case
+        //     if (DEBUG_BUCKET_INDEX >= i || DEBUG_BUCKET_INDEX <= next_valid) {
+        //         edge_contains_debug_bucket = true;
+        //     }
+        // }
+        // if (edge_contains_debug_bucket && !edge_cloud.points_.empty()) {
+        //     sensor_msgs::msg::PointCloud2 debug_pc2;
+        //     debug_pc2.header.frame_id = frame_id;
+        //     debug_pc2.header.stamp = stamp;
+        //     sensor_msgs::PointCloud2Modifier modifier(debug_pc2);
+        //     modifier.setPointCloud2FieldsByString(1, "xyz");
+        //     modifier.resize(edge_cloud.points_.size());
+        //     sensor_msgs::PointCloud2Iterator<float> iter_x(debug_pc2, "x");
+        //     sensor_msgs::PointCloud2Iterator<float> iter_y(debug_pc2, "y");
+        //     sensor_msgs::PointCloud2Iterator<float> iter_z(debug_pc2, "z");
+        //     for (const auto& pt : edge_cloud.points_) {
+        //         *iter_x = static_cast<float>(pt(0));
+        //         *iter_y = static_cast<float>(pt(1));
+        //         *iter_z = static_cast<float>(pt(2));
+        //         ++iter_x; ++iter_y; ++iter_z;
+        //     }
+        //     pointcloud_publisher_again_->publish(debug_pc2);
+        // }
+
+        
+
+
+
+      }
+      else if (isAllLimitFromThisToNextValid(radial_buckets, i))
+      {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_FREE_SPACE;
+        vertex.perpendicular_std = 0.0f;
+      }
+      else
+      {
+        vertex.state = sfframework::msg::StochasticVertex::STATE_OCCLUDED;
+        vertex.perpendicular_std = 0.0f;
+      }
+
       msg.vertices.emplace_back(vertex);
     }
 
@@ -1427,6 +1575,7 @@ class CompressedStochasticPolygon : public SFStrategy
     polygon_publisher_ = node_->create_publisher<geometry_msgs::msg::PolygonStamped>("~/debug_polygon", 10);
     process_time_publisher_ = node_->create_publisher<std_msgs::msg::Float64>("~/" + name_ + "/process_time", 10);
     pointcloud_publisher_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug_pointcloud", 10);
+    pointcloud_publisher_again_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug_pointcloud_again", 10);
     marker_array_publisher_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>("~/debug_polylines", 10);
     laserscan_publisher_ = node_->create_publisher<sensor_msgs::msg::LaserScan>("~/debug_laserscan", 10);
     pointcloud_multiarray_publisher_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("~/debug_pointcloud_multiarray", 10);
@@ -1489,12 +1638,18 @@ class CompressedStochasticPolygon : public SFStrategy
       params.circle_subdivisions,
       0);
 
+    std::vector<std::shared_ptr<open3d::geometry::PointCloud>> selected_cloud_per_bucket(
+    params.circle_subdivisions,
+    nullptr);
+
     selectClosestClusters(
       radial_buckets_multiarray,
       selected_label_per_bucket,
       selected_centroid_per_bucket,
       selected_covariance_per_bucket,
-      selected_point_count_per_bucket);
+      selected_point_count_per_bucket,
+      selected_cloud_per_bucket
+    );
 
     auto radial_buckets = buildRadialBuckets(
       params.circle_subdivisions,
@@ -1505,7 +1660,9 @@ class CompressedStochasticPolygon : public SFStrategy
       selected_label_per_bucket,
       selected_centroid_per_bucket,
       selected_covariance_per_bucket,
-      selected_point_count_per_bucket);
+      selected_point_count_per_bucket,
+      selected_cloud_per_bucket
+    );
 
     defineTopologicalSegmentsDensityBased(
       radial_buckets,

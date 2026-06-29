@@ -13,7 +13,7 @@ uint8 STATE_OCCLUDED=2     # Blind spot or missing data
 # The state flag for the edge from this vertex to the next
 uint8 state
 
-# The variance of the orthogonal distances of the culled points
-# relative to the simplified edge starting at this vertex.
+# The standard deviation of the orthogonal distances of the culled points, the initial and final point. 
+# Relative to the simplified edge starting at this vertex.
 # Set to 0.0 if state is FREE_SPACE.
-float32 perpendicular_variance
+float32 perpendicular_std
